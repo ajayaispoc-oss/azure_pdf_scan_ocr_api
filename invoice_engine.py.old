@@ -1,0 +1,189 @@
+import io
+import re
+import os
+import logging
+from typing import List, Dict, Any, Tuple
+import pdfplumber
+from pypdf import PdfReader, PdfWriter
+from azure.identity import DefaultAzureCredential
+from azure.ai.documentintelligence import DocumentIntelligenceClient
+from azure.ai.documentintelligence.models import AnalyzeResult
+
+class EnterpriseInvoiceEngine:
+    """
+    Decoupled Core Processing Engine managing Ingestion Guardrails, 
+    DPI Calculations, Structural Splitting, and Cloud AI Extraction.
+    """
+    def __init__(self, max_file_size_mb: float = 50.0, max_line_limit: int = 1000, max_page_limit: int = 200, min_dpi: int = 300):
+        self.max_file_size_mb = max_file_size_mb
+        self.max_line_limit = max_line_limit
+        self.max_page_limit = max_page_limit
+        self.min_dpi = min_dpi
+        self.allowed_extensions = {".pdf"}
+        self.allowed_mime_types = {"application/pdf"}
+        
+        # Initialize thread-safe secure client configuration
+        endpoint = os.environ["DOCUMENT_INTELLIGENCE_ENDPOINT"]
+        api_key = os.getenv("DOCUMENT_INTELLIGENCE_KEY")
+        
+        if api_key:
+            from azure.core.credentials import AzureKeyCredential
+            self.client = DocumentIntelligenceClient(endpoint=endpoint, credential=AzureKeyCredential(api_key))
+        else:
+            self.client = DocumentIntelligenceClient(endpoint=endpoint, credential=DefaultAzureCredential())
+
+    def validate_format_and_size(self, filename: str, mime_type: str, size_bytes: int) -> float:
+        """Enforces initial ingestion constraints on structure types and raw byte lengths."""
+        file_ext = os.path.splitext(filename)[1].lower()
+        if file_ext not in self.allowed_extensions:
+            raise TypeError(f"Ingestion Error: File extension '{file_ext}' is unauthorized.")
+        if mime_type not in self.allowed_mime_types:
+            raise TypeError(f"Ingestion Error: Declared MIME type '{mime_type}' does not conform.")
+        if size_bytes == 0:
+            raise ValueError("Ingestion Error: Document stream contains 0 bytes.")
+
+        file_size_mb = size_bytes / (1024 * 1024)
+        if file_size_mb > self.max_file_size_mb:
+            raise ValueError(f"Operational Stop: File size ({file_size_mb:.2f}MB) exceeds limit of {self.max_file_size_mb}MB.")
+        return file_size_mb
+
+    def validate_pdf_and_calculate_dpi(self, pdf_bytes: bytes) -> Dict[str, Any]:
+        """
+        Scans internal PDF streams to identify corruption, password protections,
+        and mathematically calculates the absolute DPI of all embedded images.
+        """
+        metrics = {"is_encrypted": False, "calculated_dpis": [], "page_count": 0}
+        
+        # 1. Structural check via pypdf
+        try:
+            reader = PdfReader(io.BytesIO(pdf_bytes))
+            metrics["page_count"] = len(reader.pages)
+            if reader.is_encrypted:
+                metrics["is_encrypted"] = True
+                raise ValueError("Compliance Error: PDF file is encrypted or password-protected.")
+            if metrics["page_count"] == 0:
+                raise ValueError("Compliance Error: PDF document contains 0 logical pages.")
+        except Exception as e:
+            if "Compliance Error" in str(e): raise e
+            raise ValueError(f"Corrupted File Structure: PDF is unreadable. Details: {str(e)}")
+
+        # 2. In-Memory Resolution Check via pdfplumber
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for page_num, page in enumerate(pdf.pages, start=1):
+                for img_idx, img_obj in enumerate(page.images):
+                    # Physical bounding box footprint (in points; 72 points = 1 inch)
+                    layout_w_pts = img_obj.get("width", 0)
+                    layout_h_pts = img_obj.get("height", 0)
+                    
+                    if layout_w_pts <= 0 or layout_h_pts <= 0:
+                        continue
+                        
+                    layout_w_in = layout_w_pts / 72.0
+                    layout_h_in = layout_h_pts / 72.0
+                    
+                    # Pixel matrix lengths from binary metadata streams
+                    pixel_w = img_obj.get("stream", {}).get("Width", img_obj.get("bits", 0))
+                    pixel_h = img_obj.get("stream", {}).get("Height", img_obj.get("bits", 0))
+                    
+                    if pixel_w > 0 and pixel_h > 0:
+                        dpi_w = pixel_w / layout_w_in
+                        dpi_h = pixel_h / layout_h_in
+                        computed_dpi = round((dpi_w + dpi_h) / 2)
+                        metrics["calculated_dpis"].append(computed_dpi)
+                        
+                        logging.info(f"[DPI Diagnostics] Page {page_num}, Img {img_idx}: Calculated Resolution = {computed_dpi} DPI")
+                        
+                        if computed_dpi < self.min_dpi:
+                            raise ValueError(f"Compliance Error: Image resolution ({computed_dpi} DPI) drops below mandatory threshold of {self.min_dpi} DPI. Rejecting document.")
+                            
+        return metrics
+
+    def process_layout_analysis(self, pdf_bytes: bytes) -> AnalyzeResult:
+        """Executes layout extraction to parse textual line numbers, density, and structure strings."""
+        poller = self.client.begin_analyze_document(
+            "prebuilt-layout", body=pdf_bytes, content_type="application/pdf"
+        )
+        result: AnalyzeResult = poller.result()
+        
+        # Enforce textual density ceilings post-OCR
+        total_pages = len(result.pages) if result.pages else 0
+        if total_pages > self.max_page_limit:
+            raise ValueError(f"Operational Stop: Document page length ({total_pages}) exceeds allowed limit.")
+
+        total_lines = sum(len(page.lines) for page in result.pages if page.lines)
+        if total_lines > self.max_line_limit:
+            raise ValueError(f"Operational Stop: Total text density ({total_lines} lines) exceeds threshold limit of {self.max_line_limit} lines.")
+            
+        return result
+
+    def split_multi_invoice_document(self, ocr_result: AnalyzeResult, pdf_bytes: bytes) -> List[bytes]:
+        """Analyzes logical paragraph positions to segment document blocks entirely in-memory."""
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        total_pages = len(reader.pages)
+        invoice_start_keywords = re.compile(r"(invoice|tax\s*invoice|factura|rechnung|发票|账单)", re.IGNORECASE)
+        
+        start_pages = [1]  # The origin frame is implicitly the start index of document one
+        page_text_map = {i: "" for i in range(1, total_pages + 1)}
+        
+        if ocr_result.paragraphs:
+            for p in ocr_result.paragraphs:
+                if p.bounding_regions:
+                    p_num = p.bounding_regions[0].page_number
+                    page_text_map[p_num] += " " + p.content
+
+        # Scan successive sheets for explicit text markers
+        for page_num in range(2, total_pages + 1):
+            if invoice_start_keywords.search(page_text_map[page_num]):
+                start_pages.append(page_num)
+
+        split_segments = []
+        for idx, start_page in enumerate(start_pages):
+            end_page = start_pages[idx + 1] - 1 if idx + 1 < len(start_pages) else total_pages
+            writer = PdfWriter()
+            
+            for p_idx in range(start_page - 1, end_page):
+                writer.add_page(reader.pages[p_idx])
+                
+            out_stream = io.BytesIO()
+            writer.write(out_stream)
+            split_segments.append(out_stream.getvalue())
+            logging.info(f"[Split Engine] Isolated sub-invoice component segment page boundary: {start_page} to {end_page}")
+            
+        return split_segments
+
+    def extract_invoice_fields(self, invoice_pdf_bytes: bytes) -> Dict[str, Any]:
+        """Processes isolated invoice streams via Document Intelligence prebuilt models."""
+        poller = self.client.begin_analyze_document(
+            "prebuilt-invoice", body=invoice_pdf_bytes, content_type="application/pdf"
+        )
+        result: AnalyzeResult = poller.result()
+        
+        extracted_data = {
+            "vendor_name": None, "invoice_id": None, "invoice_date": None,
+            "due_date": None, "purchase_order": None, "invoice_total": None,
+            "total_tax": None, "line_items": []
+        }
+
+        if not result.documents:
+            return extracted_data
+
+        fields = result.documents[0].fields
+        if fields:
+            extracted_data["vendor_name"] = fields.get("VendorName").value if fields.get("VendorName") else None
+            extracted_data["invoice_id"] = fields.get("InvoiceId").value if fields.get("InvoiceId") else None
+            extracted_data["invoice_date"] = str(fields.get("InvoiceDate").value) if fields.get("InvoiceDate") else None
+            extracted_data["due_date"] = str(fields.get("DueDate").value) if fields.get("DueDate") else None
+            extracted_data["purchase_order"] = fields.get("PurchaseOrder").value if fields.get("PurchaseOrder") else None
+            extracted_data["invoice_total"] = fields.get("InvoiceTotal").value.amount if fields.get("InvoiceTotal") and hasattr(fields.get("InvoiceTotal").value, 'amount') else None
+            extracted_data["total_tax"] = fields.get("TotalTax").value.amount if fields.get("TotalTax") and hasattr(fields.get("TotalTax").value, 'amount') else None
+
+            if fields.get("Items"):
+                for item in fields.get("Items").value:
+                    it_fields = item.value
+                    extracted_data["line_items"].append({
+                        "description": it_fields.get("Description").value if it_fields.get("Description") else None,
+                        "quantity": it_fields.get("Quantity").value if it_fields.get("Quantity") else None,
+                        "unit_price": it_fields.get("UnitPrice").value.amount if it_fields.get("UnitPrice") and hasattr(it_fields.get("UnitPrice").value, 'amount') else None,
+                        "amount": it_fields.get("Amount").value.amount if it_fields.get("Amount") and hasattr(it_fields.get("Amount").value, 'amount') else None
+                    })
+        return extracted_data
